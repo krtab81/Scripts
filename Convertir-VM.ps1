@@ -4,18 +4,30 @@
     a formato VMware (VMX).
 
 .DESCRIPTION
-    Tipos de origen admitidos:
+    Tipos de origen:
       - Carpeta que contiene exactamente un archivo .vbox de una VM registrada en
         VirtualBox. La VM se exporta a OVA con VBoxManage y se convierte a VMware.
-      - Archivo .ova. Se convierte directamente con OVF Tool.
+      - Archivo .ova de VirtualBox o de VMware. Se convierte con OVF Tool.
 
-    La conversion intenta primero ovftool normal; si falla, reintenta con --lax
-    (equivalente a "relajar la comprobacion" de VMware); si aun asi falla,
-    desempaqueta el OVA y corrige el OVF antes de reintentar.
+    Flujo de conversion:
+      1. Origen -> metadatos (nombre, SO, red, MAC, firmware, almacenamiento).
+      2. Si es carpeta .vbox, se exporta a OVA con VBoxManage.
+      3. ovftool normal -> si falla, --lax -> si falla, se corrige el OVF y se
+         reintenta. La VM no se arranca durante la conversion.
+      4. Ajustes del VMX: guestOS, version de hardware, firmware, CD/DVD, NIC y red.
+      5. Se mueve la VM a Destino y se copia conversion.log.
 
-    Se conservan los datos de red que existan en el origen (modo, MAC y conexion)
-    y se ajusta el VMX: guestOS, version de hardware, firmware, CD/DVD y adaptador
-    de red. No se anaden argumentos nuevos.
+    Red de origen:
+      - NAT -> nat; Bridged -> bridged; HostOnly -> hostonly.
+      - InternalNetwork -> hostonly (aproximado); NATNetwork -> nat (aproximado).
+      - Portgroup de VMware o red desconocida -> se conserva lo que puso ovftool.
+      - startConnected se toma del origen.
+      - MAC: se conserva si existe en la OVA; si no, se genera una nueva.
+      - Los reenvios de puertos NAT se registran, pero no se migran.
+      - Una IP fija en el NAT de VirtualBox (10.0.2.x) puede no valer en VMware NAT.
+
+    No se anaden argumentos nuevos. Los parametros son los mismos que en la
+    version anterior.
 
 .PARAMETER Origen
     Carpeta con un unico archivo .vbox o archivo .ova.
@@ -36,11 +48,12 @@
     Valores admitidos: auto, e1000, e1000e, vmxnet3, vlance.
     auto (predeterminado) elige segun el SO invitado:
       DOS/95/98/ME/NT -> vlance
-      XP/2000/2003 -> e1000
-      Vista/7/8/10/11 -> e1000e
-      Server 2012/2016/2019/2022 -> e1000e
+      XP/2000/2003/2008 -> e1000
+      Vista/7/8/10/11 y Server 2012/2016/2019/2022 -> e1000e
       Linux -> vmxnet3
+      FreeBSD/Solaris -> e1000
       otros o no detectado -> e1000
+    -NicModel tiene prioridad sobre la tabla automatica.
 
 .PARAMETER KeepOVA
     Conserva el OVA (generado o de origen) en la carpeta final.
@@ -61,11 +74,43 @@
 .EXAMPLE
     .\Convertir-VM.ps1 -Origen "E:\vbox\MiVM.ova" -Destino "E:\MVvm\" -NicModel e1000 -HardwareVersion vmx-17
 
+.EXAMPLE
+    .\Convertir-VM.ps1 -Origen "E:\vbox\OVAdeVMware.ova" -Destino "E:\MVvm\" -GuestOS windows10-64
+
+.EXAMPLE
+    .\Convertir-VM.ps1 -Origen "E:\vbox\MiVM.ova" -Destino "E:\MVvm\" -KeepOVA
+
 .NOTES
-    Requiere OVF Tool. Si el origen es una carpeta .vbox, requiere ademas VirtualBox
-    con la VM registrada. El origen OVA no necesita VirtualBox.
-    tar.exe se usa para leer metadatos y para el fallback del OVF si esta disponible;
-    la conversion directa con ovftool no necesita tar.
+    Version: 2.0
+    Fecha: 2026-12-10
+
+    Requisitos:
+      - OVF Tool (obligatorio).
+      - VirtualBox con la VM registrada si el origen es una carpeta .vbox.
+      - tar.exe es opcional: se usa para metadatos del OVA y para el fallback
+        del OVF; la conversion directa con ovftool no lo necesita.
+      - Windows PowerShell 5.1 o superior.
+
+    Log y temporales:
+      - Log final: <Destino>\<VM>\conversion.log
+      - Carpeta temporal: <Destino>\.migration_<guid>
+      - Si la conversion falla, la carpeta temporal se conserva para diagnostico.
+      - Si la conversion termina bien, la carpeta temporal se elimina.
+
+    Codigos de salida:
+      0 = conversion correcta o ayuda mostrada.
+      1 = error de validacion o de conversion.
+
+    Limitaciones:
+      - No se verifica el arranque real de la VM.
+      - Los reenvios de puertos NAT y la IP fija del NAT de VirtualBox pueden
+        requerir ajuste manual.
+      - El portgroup de una OVA de VMware no tiene equivalencia exacta en
+        Workstation; se conserva lo que decide ovftool.
+      - SATA/AHCI en XP/2000/2003 solo se avisa; no se cambia el controlador.
+      - Linux antiguo puede no tener driver vmxnet3; usar -NicModel e1000.
+      - Las OVAs deben ser de confianza: se extraen y se ejecutan herramientas
+        externas sobre su contenido.
 #>
 [CmdletBinding()]
 param(
@@ -99,6 +144,8 @@ param(
 
 $ErrorActionPreference = "Stop"
 
+$ScriptVersion = "2.0"
+
 # ==========================================================
 # ESTADO GLOBAL
 # ==========================================================
@@ -115,6 +162,7 @@ $OVFTool    = $null
 # FUNCIONES
 # ==========================================================
 
+# Limpia caracteres de control/ANSI para consola y log.
 function Get-SafeText {
     param([string]$Text)
 
@@ -124,6 +172,7 @@ function Get-SafeText {
     return $Result
 }
 
+# Escribe en consola y en conversion.log. Un fallo de log no aborta la conversion.
 function Write-Log {
     param(
         [string]$Message,
@@ -146,6 +195,7 @@ function Write-Log {
     }
 }
 
+# Muestra un error limpio, conserva temporales y sale con codigo 1.
 function Stop-WithError {
     param([string]$Message)
 
@@ -168,6 +218,7 @@ function Stop-WithError {
     exit 1
 }
 
+# Ejecuta una herramienta externa, opcionalmente en vivo, y valida el codigo de salida.
 function Invoke-External {
     param(
         [string]$Executable,
@@ -199,6 +250,7 @@ function Invoke-External {
     return $Lines
 }
 
+# Lee un valor del registro sin lanzar error si la clave o el valor no existen.
 function Get-RegistryValue {
     param(
         [string]$Path,
@@ -219,6 +271,7 @@ function Get-RegistryValue {
     return $null
 }
 
+# Busca VBoxManage.exe en registro, PATH y rutas conocidas.
 function Resolve-VBoxManagePath {
     $Candidates = New-Object System.Collections.Generic.List[string]
 
@@ -251,6 +304,7 @@ function Resolve-VBoxManagePath {
     return $null
 }
 
+# Busca ovftool.exe (instalacion independiente o incluida en Workstation).
 function Resolve-OvfToolPath {
     $Candidates = New-Object System.Collections.Generic.List[string]
 
@@ -285,6 +339,7 @@ function Resolve-OvfToolPath {
     return $null
 }
 
+# Localiza tar.exe de Windows (System32) o en PATH. Es opcional.
 function Resolve-TarPath {
     $SystemTar = Join-Path $env:SystemRoot 'System32\tar.exe'
     if (Test-Path -LiteralPath $SystemTar) {
@@ -299,6 +354,7 @@ function Resolve-TarPath {
     return $null
 }
 
+# Carga XML con DTD y entidades externas prohibidas.
 function Read-SafeXmlFile {
     param([string]$Path)
 
@@ -320,6 +376,7 @@ function Read-SafeXmlFile {
     }
 }
 
+# Normaliza una MAC a AA:BB:CC:DD:EE:FF o devuelve $null si no es valida.
 function Format-MacAddress {
     param([string]$Mac)
 
@@ -335,12 +392,15 @@ function Format-MacAddress {
     return ($Parts -join ':')
 }
 
+# Lee los adaptadores de red actuales de un nodo Machine de VirtualBox.
+# Usa solo Hardware/Network para no recoger adaptadores de snapshots.
 function Get-VBoxNetworkAdapters {
     param([System.Xml.XmlNode]$MachineNode)
 
     $Result = @()
     if ($null -eq $MachineNode) { return $Result }
 
+    # Solo la red actual de Hardware; excluye adaptadores de snapshots.
     $NetworkNode = $MachineNode.SelectSingleNode("*[local-name()='Hardware']/*[local-name()='Network']")
     if ($null -eq $NetworkNode) {
         $NetworkNode = $MachineNode.SelectSingleNode("*[local-name()='Network']")
@@ -441,6 +501,7 @@ function Get-VBoxNetworkAdapters {
     return $Result
 }
 
+# Lee los adaptadores Ethernet estandar (ResourceType 10) de un OVF/OVA.
 function Get-OvfNetworkAdapters {
     param([System.Xml.XmlDocument]$Ovf)
 
@@ -450,6 +511,7 @@ function Get-OvfNetworkAdapters {
     foreach ($Item in $Ovf.SelectNodes("//*[local-name()='VirtualHardwareSection']/*[local-name()='Item']")) {
         $ResourceTypeNode = $Item.SelectSingleNode("*[local-name()='ResourceType']")
         if ($null -eq $ResourceTypeNode) { continue }
+        # ResourceType 10 = adaptador Ethernet.
         if ($ResourceTypeNode.InnerText.Trim() -ne '10') { continue }
 
         $ConnectionNode = $Item.SelectSingleNode("*[local-name()='Connection']")
@@ -501,6 +563,7 @@ function Get-OvfNetworkAdapters {
     return $Result
 }
 
+# Lee los controladores de almacenamiento estandar (SCSI/SATA) de un OVF.
 function Get-OvfStorageTypes {
     param([System.Xml.XmlDocument]$Ovf)
 
@@ -509,6 +572,7 @@ function Get-OvfStorageTypes {
         $ResourceTypeNode = $Item.SelectSingleNode("*[local-name()='ResourceType']")
         if ($null -eq $ResourceTypeNode) { continue }
         $ResourceType = $ResourceTypeNode.InnerText.Trim()
+        # 6 = SCSI, 20 = SATA.
         if ($ResourceType -notin @('6', '20')) { continue }
 
         $SubTypeNode = $Item.SelectSingleNode("*[local-name()='ResourceSubType']")
@@ -526,6 +590,9 @@ function Get-OvfStorageTypes {
     return $Result
 }
 
+# Traduce VirtualBox OSType a guestOS de VMX.
+# IMPORTANTE: el orden importa; los patrones mas especificos van primero.
+# Valores canonicos de VMX; anadir aqui nuevos OSType.
 function Get-VmwareGuestOS {
     param([string]$VBoxOSType)
 
@@ -581,6 +648,8 @@ function Get-VmwareGuestOS {
     }
 }
 
+# Elige el modelo de NIC segun el guestOS. -NicModel tiene prioridad.
+# Tabla de compatibilidad; anadir aqui nuevas familias de SO.
 function Get-DefaultNicModel {
     param([string]$GuestOS)
 
@@ -605,6 +674,7 @@ function Get-DefaultNicModel {
     }
 }
 
+# Reemplaza o anade una clave del VMX. Rechaza comillas y saltos de linea.
 function Set-VmxValue {
     param(
         [string[]]$Lines,
@@ -629,6 +699,7 @@ function Set-VmxValue {
     return ,$Out
 }
 
+# Devuelve el valor de una clave del VMX o $null si no existe.
 function Get-VmxValue {
     param(
         [string[]]$Lines,
@@ -643,6 +714,7 @@ function Get-VmxValue {
     return $null
 }
 
+# Elimina una clave del VMX (por ejemplo address/checkMACAddress).
 function Remove-VmxKey {
     param(
         [string[]]$Lines,
@@ -656,6 +728,7 @@ function Remove-VmxKey {
     return ,@($Out)
 }
 
+# Quita del OVF los <Item> con un ResourceType concreto (sonido, etc.).
 function Remove-OvfItemType {
     param(
         [string]$Text,
@@ -670,6 +743,7 @@ function Remove-OvfItemType {
     return [pscustomobject]@{ Text = [regex]::Replace($Text, $Pattern, ''); Count = $Count }
 }
 
+# Vacia una carpeta de salida antes de reintentar una conversion.
 function Clear-OutputFolder {
     param([string]$Path)
 
@@ -679,12 +753,16 @@ function Clear-OutputFolder {
     }
 }
 
+# Valida el contenido de un OVA antes de extraerlo:
+# - sin rutas absolutas, con unidad, '..' ni nombres que empiecen por '-';
+# - sin enlaces simbolicos ni duros.
 function Test-TarEntriesSafe {
     param(
         [string]$TarPath,
         [string]$Archive
     )
 
+    # 1) Nombres: rechazar rutas que puedan salir del directorio de extraccion.
     $Names = @(& $TarPath -tf $Archive 2>$null)
     if ($LASTEXITCODE -ne 0) {
         throw "No se pudo leer el contenido del OVA con tar.exe."
@@ -706,6 +784,7 @@ function Test-TarEntriesSafe {
         }
     }
 
+    # 2) Tipos: rechazar enlaces simbolicos/duros; solo se extraen archivos y carpetas.
     $VerboseLines = @(& $TarPath -tvf $Archive 2>$null)
     if ($LASTEXITCODE -ne 0) {
         throw "No se pudo verificar el tipo de las entradas del OVA."
@@ -719,6 +798,8 @@ function Test-TarEntriesSafe {
     return $Names
 }
 
+# Lee nombre, SO, red, MAC, firmware y almacenamiento del OVF dentro del OVA.
+# tar es opcional: si no esta, devuelve datos vacios y la conversion directa sigue.
 function Read-OvaMetadata {
     param([string]$OvaPath)
 
@@ -748,12 +829,14 @@ function Read-OvaMetadata {
 
         Invoke-External $script:TarExe @("-xf", $OvaPath, "-C", $TempFolder, $OvfEntry) | Out-Null
 
+        # Se extrae solo el OVF a un directorio temporal; los discos no se tocan.
         $OvfFile = Get-ChildItem -LiteralPath $TempFolder -Filter "*.ovf" -File -Recurse | Select-Object -First 1
         if ($null -eq $OvfFile) { throw "No se pudo extraer el OVF del OVA." }
 
         $Ovf = Read-SafeXmlFile -Path $OvfFile.FullName
         $OvfAdapters = @(Get-OvfNetworkAdapters -Ovf $Ovf)
 
+        # vbox:Machine es la extension propia de las OVAs de VirtualBox.
         $MachineNode = $null
         foreach ($Node in $Ovf.SelectNodes("//*[local-name()='Machine']")) {
             if ($Node.NamespaceURI -eq 'http://www.virtualbox.org/ovf/machine') {
@@ -788,6 +871,7 @@ function Read-OvaMetadata {
                 $Result.Firmware = $FirmwareType
             }
 
+            # Fusionar con el OVF estandar para completar modelo/MAC/conexion.
             $VBoxAdapters = @(Get-VBoxNetworkAdapters -MachineNode $MachineNode)
             if ($VBoxAdapters.Count -gt 0) {
                 foreach ($Adapter in $VBoxAdapters) {
@@ -812,6 +896,7 @@ function Read-OvaMetadata {
                     } |
                     Where-Object { $_ }
             )
+            # Controladores actuales; se excluyen los de snapshots.
             $StorageNodes = $MachineNode.SelectNodes("*[local-name()='Hardware']/*[local-name()='StorageControllers']/*[local-name()='StorageController']")
             if ($StorageNodes.Count -eq 0) {
                 $StorageNodes = $MachineNode.SelectNodes("*[local-name()='StorageControllers']/*[local-name()='StorageController']")
@@ -851,6 +936,8 @@ function Read-OvaMetadata {
             }
         }
 
+        # vmw:osType es un identificador de vSphere. Solo se registra para
+        # diagnostico; el guestOS efectivo es el que genera ovftool.
         $OsNode = $Ovf.SelectSingleNode("//*[local-name()='OperatingSystemSection']")
         if ($null -ne $OsNode) {
             $OsTypeAttr = $OsNode.Attributes | Where-Object { $_.LocalName -eq 'osType' } | Select-Object -First 1
@@ -859,6 +946,7 @@ function Read-OvaMetadata {
             }
         }
 
+        # El firmware puede venir como <Firmware> o como vmw:Config key="firmware".
         if ([string]::IsNullOrWhiteSpace($Result.Firmware)) {
             $FirmwareNode = $Ovf.SelectSingleNode("//*[local-name()='Firmware']")
             if ($null -ne $FirmwareNode) {
@@ -891,6 +979,7 @@ function Read-OvaMetadata {
     return $Result
 }
 
+# Copia al log los warnings de ovftool aunque la conversion sea correcta.
 function Write-OvfToolWarnings {
     param([object[]]$Output)
 
@@ -903,6 +992,8 @@ function Write-OvfToolWarnings {
     }
 }
 
+# Convierte OVA -> VMX en tres fases:
+#   1) ovftool normal; 2) --lax; 3) fallback con correccion del OVF.
 function Convert-OvaToVmx {
     param(
         [string]$OvaPath,
@@ -1073,6 +1164,8 @@ function Convert-OvaToVmx {
     }
 }
 
+# Aplica al VMX el modo de red, la MAC y startConnected del origen.
+# Se mapean solo adaptadores habilitados, en orden, a los ethernetN del VMX.
 function Set-SourceNetworkToVmx {
     param(
         [string[]]$Lines,
@@ -1099,6 +1192,7 @@ function Set-SourceNetworkToVmx {
     )
 
     $Adapters = @($SourceAdapters | Sort-Object Index)
+    # Solo los adaptadores habilitados se mapean a ethernetN; ovftool suele omitir los deshabilitados.
     $EnabledAdapters = @($Adapters | Where-Object { $_.Enabled })
     $DisabledAdapters = @($Adapters | Where-Object { !$_.Enabled })
 
@@ -1128,6 +1222,7 @@ function Set-SourceNetworkToVmx {
             Write-Log "Red ${Prefix}: present FALSE -> TRUE (adaptador habilitado en el origen)."
         }
 
+        # Mapeo de modos VirtualBox/OVF -> connectionType de VMware.
         $AppliedMode = $null
         $ModeWarning = $null
         switch ($Adapter.Mode) {
@@ -1178,6 +1273,7 @@ function Set-SourceNetworkToVmx {
             }
         }
 
+        # MAC: conservar si existe; si no, dejar que VMware genere una nueva.
         $FormattedMac = Format-MacAddress $Adapter.Mac
         if (![string]::IsNullOrWhiteSpace($FormattedMac)) {
             $Lines = Set-VmxValue $Lines "$Prefix.addressType" "static"
@@ -1199,6 +1295,7 @@ function Set-SourceNetworkToVmx {
 
         $ForwardCount = @($Adapter.PortForwards).Count
         if ($ForwardCount -gt 0) {
+            # No se migran al VMX; VMware usa configuracion NAT global del host.
             $PortForwards += @($Adapter.PortForwards | ForEach-Object { "${Prefix}: $_" })
         }
     }
@@ -1215,6 +1312,7 @@ function Set-SourceNetworkToVmx {
     }
 }
 
+# Detecta XP/2000/2003 con disco SATA y devuelve un aviso; no modifica el VMX.
 function Get-LegacySataWarning {
     param(
         [string[]]$Lines,
@@ -1389,6 +1487,7 @@ try {
 
     # --- Cabecera del log ----------------------------------
     Write-Log "INICIO DE CONVERSION"
+    Write-Log "Script version: $ScriptVersion"
     Write-Log "Tipo de origen: $SourceType"
     Write-Log "Maquina: $VMName"
     Write-Log "Origen: $Origen"
@@ -1729,6 +1828,7 @@ try {
     $SafeVmName = Get-SafeText $VMName
     Write-Host ""
     Write-Host "CONVERSION FINALIZADA CORRECTAMENTE" -ForegroundColor Green
+    Write-Host "Version: $ScriptVersion"
     Write-Host "Maquina: $SafeVmName"
     Write-Host "VMX: $(Join-Path $FinalFolder $VMXFile.Name)"
     Write-Host "Destino: $FinalFolder"
